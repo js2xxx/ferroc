@@ -261,10 +261,10 @@ trait StorageExt {
 }
 
 /// Finds the lowest bit position `bit <= BITS - count` where `count`
-/// consecutive bits in `cur` are zero (`3 <= count <= BITS`).
+/// consecutive bits in `cur` are zero (`3 <= count < BITS`).
 #[inline(never)]
 fn find_zero_run_wide(cur: usize, count: u32) -> Option<u32> {
-    debug_assert!((3..=BITS).contains(&count));
+    debug_assert!((3..BITS).contains(&count));
 
     // Prefix-OR doubling: bit `b` of `busy` is 1 iff any of bits
     // `b..b+count` in `cur` is 1.
@@ -281,11 +281,17 @@ fn find_zero_run_wide(cur: usize, count: u32) -> Option<u32> {
                 busy |= busy >> (count - 8);
             } else {
                 busy |= busy >> 8;
-                if count <= 32 {
-                    busy |= busy >> (count - 16);
-                } else {
+                #[cfg(target_pointer_width = "64")]
+                if count > 32 {
                     busy |= busy >> 16;
                     busy |= busy >> (count - 32);
+                } else {
+                    busy |= busy >> (count - 16);
+                }
+                #[cfg(not(target_pointer_width = "64"))]
+                {
+                    debug_assert!(count <= 32);
+                    busy |= busy >> (count - 16);
                 }
             }
         }
@@ -311,6 +317,9 @@ fn find_zero_run(cur: usize, count: u32) -> Option<u32> {
         let free = !(cur | (cur >> 1)) & (!0usize >> 1);
         return (free != 0).then(|| free.trailing_zeros());
     }
+    if count == BITS {
+        return (cur == 0).then_some(0);
+    }
     find_zero_run_wide(cur, count)
 }
 
@@ -326,6 +335,7 @@ impl StorageExt for AtomicUsize {
 
     #[inline]
     fn allocate_from(&self, mut cur: usize, count: u32) -> Option<u32> {
+        debug_assert!((1..=BITS).contains(&count));
         let mask = !0usize >> (BITS - count);
 
         loop {
@@ -372,6 +382,8 @@ mod tests {
 
     #[test]
     fn find_zero_run_parity() {
+        let quarter = BITS / 4;
+        let middle_hole = !((!0usize >> (BITS - quarter)) << quarter);
         let edge_patterns: [usize; 12] = [
             0,
             !0,
@@ -379,12 +391,12 @@ mod tests {
             !1,
             1usize << (BITS - 1),
             !(1usize << (BITS - 1)),
-            0x5555_5555_5555_5555usize,
-            0xAAAA_AAAA_AAAA_AAAAusize,
-            0x4924_9249_2492_4924usize,
-            0xDB6D_B6DB_6DB6_DB6Dusize,
-            0xFFFF_FFFF_0000_FFFFusize,
-            0x0F0F_0F0F_0F0F_0F0Fusize,
+            0x5555_5555_5555_5555u64 as usize,
+            0xAAAA_AAAA_AAAA_AAAAu64 as usize,
+            0x4924_9249_2492_4924u64 as usize,
+            0xDB6D_B6DB_6DB6_DB6Du64 as usize,
+            middle_hole,
+            0x0F0F_0F0F_0F0F_0F0Fu64 as usize,
         ];
 
         for &pat in &edge_patterns {
@@ -429,13 +441,31 @@ mod tests {
         assert_eq!(bm.allocate(5, 1), None);
 
         // Verify start >= len wraps modulo len, matching cycle().skip(start).
-        storage[1].store(!(0b11usize << 62), Relaxed);
-        assert_eq!(bm.allocate(11, 2), Some((1, 62)));
+        let high_bit = BITS - 2;
+        storage[1].store(!(0b11usize << high_bit), Relaxed);
+        assert_eq!(bm.allocate(11, 2), Some((1, high_bit)));
         assert_eq!(storage[1].load(Relaxed), !0);
 
         // Verify set::<false> releases bits for re-allocation.
-        bm.set::<false>(130..135);
+        let release_start = 2 * BITS + 2;
+        bm.set::<false>(release_start..release_start + 5);
         assert_eq!(bm.allocate(0, 5), Some((2, 2)));
         assert_eq!(storage[2].allocate(1), None);
+    }
+
+    #[test]
+    fn full_word_allocation_marks_all_bits() {
+        let storage: [AtomicUsize; 3] = [
+            AtomicUsize::new(0b10),
+            AtomicUsize::new(0),
+            AtomicUsize::new(1usize << (BITS - 1)),
+        ];
+        let bm = Bitmap::new(&storage);
+
+        assert_eq!(bm.allocate(0, BITS), Some((1, 0)));
+        assert_eq!(storage[0].load(Relaxed), 0b10);
+        assert_eq!(storage[1].load(Relaxed), !0);
+        assert_eq!(storage[2].load(Relaxed), 1usize << (BITS - 1));
+        assert_eq!(bm.allocate(0, BITS), None);
     }
 }
