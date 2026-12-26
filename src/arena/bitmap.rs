@@ -59,14 +59,39 @@ impl Bitmap {
     }
 
     #[inline]
-    fn loop_at(&self, start: usize) -> impl Iterator<Item = (usize, &AtomicUsize)> {
-        let enumerate = self.0.iter().enumerate();
-        enumerate.cycle().skip(start).take(self.0.len())
+    fn find_from<T>(
+        &self,
+        start: usize,
+        mut f: impl FnMut(usize, &AtomicUsize) -> Option<T>,
+    ) -> Option<T> {
+        let len = self.0.len();
+        if len == 0 {
+            return None;
+        }
+        let start = if start < len { start } else { start % len };
+        let (head, tail) = self.0.split_at(start);
+        for (i, sto) in tail.iter().enumerate() {
+            if let Some(res) = f(start + i, sto) {
+                return Some(res);
+            }
+        }
+        for (i, sto) in head.iter().enumerate() {
+            if let Some(res) = f(i, sto) {
+                return Some(res);
+            }
+        }
+        None
     }
 
+    #[inline]
     pub fn allocate_infield(&self, start: usize, count: u32) -> Option<(usize, u32)> {
-        self.loop_at(start)
-            .find_map(|(idx, sto)| Some((idx, sto.allocate(count)?)))
+        self.find_from(start, |idx, sto| {
+            let cur = sto.load(Relaxed);
+            if cur == !0 {
+                return None;
+            }
+            Some((idx, sto.allocate_from(cur, count)?))
+        })
     }
 
     /// Tries to find `count` zero bits starting from storage index `start`
@@ -171,16 +196,18 @@ impl Bitmap {
     }
 
     pub fn allocate(&self, start: usize, count: u32) -> Option<(usize, u32)> {
-        if count <= 2 {
+        if count == 1 {
+            return self.allocate_infield(start, 1);
+        }
+        if count == 2 {
+            return self.allocate_infield(start, 2);
+        }
+        if count <= BITS {
             return self.allocate_infield(start, count);
         }
 
-        let can_allocate_infield = count <= BITS;
-        self.loop_at(start).find_map(|(idx, sto)| {
-            can_allocate_infield
-                .then(|| sto.allocate(count))
-                .or_else(|| Some(self.allocate_across_in(start, count)))
-                .and_then(|bit| Some((idx, bit?)))
+        self.find_from(start, |idx, _| {
+            Some((idx, self.allocate_across_in(start, count)?))
         })
     }
 
@@ -228,28 +255,82 @@ fn mask(range: Range<u32>) -> usize {
 trait StorageExt {
     fn allocate(&self, count: u32) -> Option<u32>;
 
+    fn allocate_from(&self, cur: usize, count: u32) -> Option<u32>;
+
     fn set<const VALUE: bool>(&self, range: Range<u32>) -> (bool, bool);
 }
 
-impl StorageExt for AtomicUsize {
-    fn allocate(&self, count: u32) -> Option<u32> {
-        let mask = !(!0 << count);
-        let end = BITS - count;
+/// Finds the lowest bit position `bit <= BITS - count` where `count`
+/// consecutive bits in `cur` are zero (`3 <= count <= BITS`).
+#[inline(never)]
+fn find_zero_run_wide(cur: usize, count: u32) -> Option<u32> {
+    debug_assert!((3..=BITS).contains(&count));
 
-        let mut cur = self.load(Relaxed);
+    // Prefix-OR doubling: bit `b` of `busy` is 1 iff any of bits
+    // `b..b+count` in `cur` is 1.
+    let mut busy = cur | (cur >> 1);
+    if count <= 4 {
+        busy |= busy >> (count - 2);
+    } else {
+        busy |= busy >> 2;
+        if count <= 8 {
+            busy |= busy >> (count - 4);
+        } else {
+            busy |= busy >> 4;
+            if count <= 16 {
+                busy |= busy >> (count - 8);
+            } else {
+                busy |= busy >> 8;
+                if count <= 32 {
+                    busy |= busy >> (count - 16);
+                } else {
+                    busy |= busy >> 16;
+                    busy |= busy >> (count - 32);
+                }
+            }
+        }
+    }
+
+    let valid = !0usize >> (count - 1);
+    let free = (!busy) & valid;
+    (free != 0).then(|| free.trailing_zeros())
+}
+
+/// Finds the lowest bit position `bit <= BITS - count` where `count`
+/// consecutive bits in `cur` are zero (`1 <= count <= BITS`).
+#[inline]
+fn find_zero_run(cur: usize, count: u32) -> Option<u32> {
+    debug_assert!((1..=BITS).contains(&count));
+    if cur == !0 {
+        return None;
+    }
+    if count == 1 {
+        return Some(cur.trailing_ones());
+    }
+    if count == 2 {
+        let free = !(cur | (cur >> 1)) & (!0usize >> 1);
+        return (free != 0).then(|| free.trailing_zeros());
+    }
+    find_zero_run_wide(cur, count)
+}
+
+impl StorageExt for AtomicUsize {
+    #[inline]
+    fn allocate(&self, count: u32) -> Option<u32> {
+        let cur = self.load(Relaxed);
+        if cur == !0 {
+            return None;
+        }
+        self.allocate_from(cur, count)
+    }
+
+    #[inline]
+    fn allocate_from(&self, mut cur: usize, count: u32) -> Option<u32> {
+        let mask = !0usize >> (BITS - count);
+
         loop {
-            let mut bit = cur.trailing_ones();
-            let bit = loop {
-                if bit > end {
-                    return None;
-                }
-                let test = cur & (mask << bit);
-                if test == 0 {
-                    break bit;
-                }
-                bit = BITS - test.leading_zeros();
-            };
-            match self.compare_exchange(cur, cur | (mask << bit), AcqRel, Acquire) {
+            let bit = find_zero_run(cur, count)?;
+            match self.compare_exchange_weak(cur, cur | (mask << bit), AcqRel, Acquire) {
                 Ok(_) => break Some(bit),
                 Err(c) => cur = c,
             }
@@ -264,5 +345,97 @@ impl StorageExt for AtomicUsize {
             false => self.fetch_and(!mask, AcqRel),
         };
         (prev & mask != mask, prev & mask != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use super::{BITS, Bitmap, StorageExt, find_zero_run};
+
+    fn reference_find_zero_run(cur: usize, count: u32) -> Option<u32> {
+        let mask = !(!0usize << count);
+        let end = BITS - count;
+        let mut bit = cur.trailing_ones();
+        loop {
+            if bit > end {
+                return None;
+            }
+            let test = cur & (mask << bit);
+            if test == 0 {
+                return Some(bit);
+            }
+            bit = BITS - test.leading_zeros();
+        }
+    }
+
+    #[test]
+    fn find_zero_run_parity() {
+        let edge_patterns: [usize; 12] = [
+            0,
+            !0,
+            1,
+            !1,
+            1usize << (BITS - 1),
+            !(1usize << (BITS - 1)),
+            0x5555_5555_5555_5555usize,
+            0xAAAA_AAAA_AAAA_AAAAusize,
+            0x4924_9249_2492_4924usize,
+            0xDB6D_B6DB_6DB6_DB6Dusize,
+            0xFFFF_FFFF_0000_FFFFusize,
+            0x0F0F_0F0F_0F0F_0F0Fusize,
+        ];
+
+        for &pat in &edge_patterns {
+            for count in 1..BITS {
+                assert_eq!(
+                    find_zero_run(pat, count),
+                    reference_find_zero_run(pat, count),
+                    "mismatch for pat={pat:#x}, count={count}"
+                );
+            }
+        }
+
+        // Deterministic xorshift64* sweep across all counts 1..BITS.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..4096 {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let pat = state.wrapping_mul(0x2545_F491_4F6C_DD1D) as usize;
+            for count in 1..BITS {
+                assert_eq!(
+                    find_zero_run(pat, count),
+                    reference_find_zero_run(pat, count),
+                    "mismatch for pat={pat:#x}, count={count}"
+                );
+            }
+        }
+
+        assert_eq!(find_zero_run(0, BITS), Some(0));
+        assert_eq!(find_zero_run(1, BITS), None);
+        assert_eq!(find_zero_run(1usize << (BITS - 1), BITS), None);
+    }
+
+    #[test]
+    fn bitmap_wrap_around_allocate_and_set() {
+        let storage: [AtomicUsize; 8] = core::array::from_fn(|_| AtomicUsize::new(!0));
+        let bm = Bitmap::new(&storage);
+
+        storage[2].store(!(0b1111usize << 10), Relaxed);
+        assert_eq!(bm.allocate(5, 4), Some((2, 10)));
+        assert_eq!(storage[2].load(Relaxed), !0);
+        assert_eq!(bm.allocate(5, 1), None);
+
+        // Verify start >= len wraps modulo len, matching cycle().skip(start).
+        storage[1].store(!(0b11usize << 62), Relaxed);
+        assert_eq!(bm.allocate(11, 2), Some((1, 62)));
+        assert_eq!(storage[1].load(Relaxed), !0);
+
+        // Verify set::<false> releases bits for re-allocation.
+        bm.set::<false>(130..135);
+        assert_eq!(bm.allocate(0, 5), Some((2, 2)));
+        assert_eq!(storage[2].allocate(1), None);
     }
 }
